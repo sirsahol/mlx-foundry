@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -61,12 +62,20 @@ def get_hf_token() -> str | None:
         return None
 
 
+def validate_revision(revision: str) -> None:
+    """Require an immutable Hugging Face commit identifier."""
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("revision must be a commit SHA of 40 lowercase hexadecimal characters")
+
+
 def download_model_snapshot(
     model_id: str,
     ignore_patterns: list[str] | None = None,
     max_connections_per_server: int = 16,
     split_pieces: int = 16,
     max_concurrent_downloads: int = 4,
+    *,
+    revision: str | None = None,
 ) -> Path:
     """Download a Hugging Face model repository snapshot.
 
@@ -74,17 +83,29 @@ def download_model_snapshot(
     with automatic resume support. Falls back gracefully to standard huggingface_hub
     snapshot_download.
 
+    Pinned downloads use huggingface_hub directly and propagate download errors.
+
     Args:
         model_id: HuggingFace model identifier (e.g., 'nvidia/LocateAnything-3B').
         ignore_patterns: Glob patterns for files to skip downloading.
         max_connections_per_server: aria2c -x connection limit (default 16).
         split_pieces: aria2c -s split pieces per file (default 16).
         max_concurrent_downloads: aria2c -j max concurrent files (default 4).
+        revision: Optional commit SHA of exactly 40 lowercase hexadecimal characters.
 
     Returns:
         Path: Path to the local snapshot directory containing the downloaded model.
     """
     patterns = ignore_patterns if ignore_patterns is not None else DEFAULT_IGNORE_PATTERNS
+
+    if revision is not None:
+        validate_revision(revision)
+        from huggingface_hub import snapshot_download
+
+        snapshot = Path(snapshot_download(model_id, ignore_patterns=patterns, revision=revision))
+        if snapshot.name != revision:
+            raise ValueError("Hugging Face did not return the requested revision")
+        return snapshot
 
     # Step 1: If model is already a local directory, return it directly
     local_candidate = Path(model_id).expanduser()

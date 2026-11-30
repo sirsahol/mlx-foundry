@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,8 @@ from mlx_foundry.utils import (
     get_chip_name,
     get_system_memory_gb,
     now_iso,
+    pinned_conversion_command,
+    read_conversion_metadata,
 )
 
 console = Console()
@@ -71,14 +74,14 @@ class MLXVLMBackend(BaseBackend):
     name: str = "mlx_vlm"
 
     @classmethod
-    def can_handle(cls, model_id: str) -> bool:
+    def can_handle(cls, model_id: str, *, revision: str | None = None) -> bool:
         """Check if model is a vision-language / multimodal model."""
         model_id_lower = model_id.lower()
         if any(hint in model_id_lower for hint in VLM_ARCH_HINTS):
             return True
 
         local_path = Path(model_id)
-        if local_path.is_dir():
+        if revision is None and local_path.is_dir():
             config_path = local_path / "config.json"
             if config_path.exists():
                 try:
@@ -94,7 +97,7 @@ class MLXVLMBackend(BaseBackend):
         try:
             from huggingface_hub import model_info
 
-            info = model_info(model_id)
+            info = model_info(model_id, revision=revision)
             if info.pipeline_tag in {
                 "image-text-to-text",
                 "visual-question-answering",
@@ -117,6 +120,8 @@ class MLXVLMBackend(BaseBackend):
         quants: list[int] = DEFAULT_QUANTS,
         output_dir: Path | None = None,
         force: bool = False,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> list[ConversionResult]:
         """Convert a vision-language model to MLX format at specified quantization levels."""
@@ -138,6 +143,7 @@ class MLXVLMBackend(BaseBackend):
             console.print(f"[bold blue]Checking/downloading source snapshot for {model_id}...[/bold blue]")
             snapshot_path = download_model_snapshot(
                 model_id,
+                revision=revision,
                 ignore_patterns=[
                     "*.mp4",
                     "*.avi",
@@ -157,8 +163,16 @@ class MLXVLMBackend(BaseBackend):
             if snapshot_path and snapshot_path.is_dir():
                 hf_path_arg = str(snapshot_path)
                 console.print(f"[green]✓[/green] Snapshot ready at {hf_path_arg}")
+            elif revision is not None:
+                raise FileNotFoundError(f"Pinned snapshot directory is missing for {model_id}@{revision}")
         except Exception as e:
+            if revision is not None:
+                raise
             console.print(f"[yellow]Warning: Snapshot download check fallback: {e}[/yellow]")
+
+        engine_env = None
+        if revision is not None:
+            engine_env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 
         results: list[ConversionResult] = []
 
@@ -168,28 +182,26 @@ class MLXVLMBackend(BaseBackend):
 
             if output_path.exists():
                 if not force:
-                    meta_path = output_path / "conversion_metadata.json"
-                    if meta_path.exists():
-                        try:
-                            with open(meta_path) as f:
-                                meta = json.load(f)
-                            results.append(
-                                ConversionResult(
-                                    source_model=model_id,
-                                    output_path=output_path,
-                                    quant_bits=quant,
-                                    mlx_lm_version=meta.get("mlx_vlm_version", "mlx-vlm"),
-                                    conversion_time_seconds=meta.get("conversion_time_seconds", 0.0),
-                                    output_size_bytes=meta.get("output_size_bytes", dir_size_bytes(output_path)),
-                                    timestamp=meta.get("timestamp", now_iso()),
-                                )
+                    meta = read_conversion_metadata(
+                        output_path, model_id=model_id, revision=revision, backend=self.name, quant_bits=quant
+                    )
+                    if meta is not None:
+                        results.append(
+                            ConversionResult(
+                                source_model=model_id,
+                                output_path=output_path,
+                                quant_bits=quant,
+                                mlx_lm_version=meta.get("mlx_vlm_version", "mlx-vlm"),
+                                conversion_time_seconds=meta.get("conversion_time_seconds", 0.0),
+                                output_size_bytes=meta.get("output_size_bytes", dir_size_bytes(output_path)),
+                                timestamp=meta.get("timestamp", now_iso()),
+                                source_revision=meta.get("source_revision"),
                             )
-                            console.print(
-                                f"[green]✓[/green] Reusing existing {quant_label} conversion at {output_path}"
-                            )
-                            continue
-                        except Exception:
-                            pass
+                        )
+                        console.print(
+                            f"[green]✓[/green] Reusing existing {quant_label} conversion at {output_path}"
+                        )
+                        continue
                     console.print(
                         f"[yellow]⚠ Skipping {quant_label}: "
                         f"output already exists at {output_path}. Use --force to overwrite.[/yellow]"
@@ -222,11 +234,16 @@ class MLXVLMBackend(BaseBackend):
                     cmd,
                     check=False,
                     timeout=7200,
+                    env=engine_env,
                 )
                 if proc.returncode != 0:
+                    if revision is not None:
+                        proc.check_returncode()
                     console.print(f"[red]✗ Conversion failed for {quant_label} (code {proc.returncode})[/red]")
                     continue
             except subprocess.TimeoutExpired:
+                if revision is not None:
+                    raise
                 console.print(f"[red]✗ Conversion timed out for {quant_label}[/red]")
                 continue
 
@@ -268,6 +285,11 @@ class MLXVLMBackend(BaseBackend):
                 "command": " ".join(reproduce_cmd),
                 "base_model_relation": "quantized",
             }
+            if revision is not None:
+                metadata.update(
+                    source_revision=revision,
+                    command=pinned_conversion_command(model_id, revision, self.name, quant),
+                )
 
             with open(output_path / "conversion_metadata.json", "w") as f:
                 json.dump(metadata, f, indent=2)
@@ -280,6 +302,7 @@ class MLXVLMBackend(BaseBackend):
                 conversion_time_seconds=round(elapsed, 2),
                 output_size_bytes=output_size,
                 timestamp=now_iso(),
+                source_revision=revision,
             )
             results.append(res)
             console.print(

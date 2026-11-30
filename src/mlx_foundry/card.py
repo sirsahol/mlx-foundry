@@ -24,6 +24,8 @@ def generate_model_card(
     benchmark_results: list[BenchmarkResult] | None = None,
     all_quant_repos: list[dict[str, Any]] | None = None,
     base_model_relation: str = DEFAULT_BASE_MODEL_RELATION,
+    *,
+    revision: str | None = None,
 ) -> str:
     """Generate a professional model card README.md.
 
@@ -85,7 +87,7 @@ def generate_model_card(
 
     # Fetch source model info
     try:
-        source_info = fetch_model_info(source_model)
+        source_info = fetch_model_info(source_model, revision=revision)
     except Exception as e:  # noqa: BLE001
         console.print(f"[yellow]Warning: Could not fetch source model info: {e}[/yellow]")
         source_info = {

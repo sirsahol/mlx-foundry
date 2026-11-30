@@ -1,5 +1,7 @@
 """CLI interface for MLX Foundry using Typer."""
 
+import json
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -20,6 +22,8 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 console = Console()
+foundry_app = typer.Typer(help="Submit and track reviewed GPU Worker Foundry batch profiles.")
+app.add_typer(foundry_app, name="foundry")
 
 
 def version_callback(value: bool):
@@ -74,6 +78,9 @@ def convert(
     prune_source_cache: Annotated[
         bool, typer.Option("--prune-source-cache", help="Prune unquantized source model cache after conversion.")
     ] = False,
+    revision: Annotated[
+        str | None, typer.Option("--revision", help="Pin the source to a full Hugging Face commit SHA.")
+    ] = None,
 ):
     """Convert a HuggingFace model to MLX format at multiple quantization levels."""
     from mlx_foundry.convert import convert_model
@@ -86,6 +93,7 @@ def convert(
         force=force,
         backend=backend,
         prune_source_cache=prune_source_cache,
+        revision=revision,
     )
 
     if results:
@@ -245,6 +253,9 @@ def pipeline(
             help="Relationship to base model (quantized, finetune, adapter, merge).",
         ),
     ] = DEFAULT_BASE_MODEL_RELATION,
+    revision: Annotated[
+        str | None, typer.Option("--revision", help="Pin the source to a full Hugging Face commit SHA.")
+    ] = None,
 ):
     """Run the full pipeline: convert → benchmark → card → publish → social."""
     from mlx_foundry.pipeline import run_pipeline
@@ -265,7 +276,67 @@ def pipeline(
         backend=backend,
         prune_source_cache=prune_source_cache,
         base_model_relation=base_model_relation,
+        revision=revision,
     )
+
+
+@foundry_app.callback()
+def foundry(
+    ctx: typer.Context,
+    origin: Annotated[str, typer.Option(envvar="MLX_FOUNDRY_CONTROL_ORIGIN")],
+    project: Annotated[str, typer.Option(envvar="MLX_FOUNDRY_CONTROL_PROJECT")],
+    environment: Annotated[str, typer.Option(envvar="MLX_FOUNDRY_CONTROL_ENVIRONMENT")],
+):
+    from mlx_foundry.foundry_control import FoundryClient
+
+    try:
+        ctx.obj = FoundryClient(
+            origin, project, environment, lambda: os.environ["MLX_FOUNDRY_CONTROL_TOKEN"]
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from None
+
+
+@foundry_app.command("submit")
+def foundry_submit(
+    ctx: typer.Context,
+    journal: Annotated[Path, typer.Option(help="Durable state file for this conversion job.")],
+    operation_id: Annotated[str, typer.Option(help="Stable Foundry operation ID for this job.")],
+    lease_id: Annotated[str, typer.Option(help="Stable Foundry lease ID for this job.")],
+    profile_id: Annotated[str, typer.Option(help="Reviewed MLX conversion profile ID.")],
+    run_seconds: Annotated[int, typer.Option(min=1)],
+    cleanup_seconds: Annotated[int, typer.Option(min=1)],
+    placement_index: Annotated[int, typer.Option(min=0)] = 0,
+):
+    """Submit a reviewed profile with the original job identifiers and durations."""
+    from mlx_foundry.foundry_control import FoundryError
+
+    launch = {
+        "operation_id": operation_id,
+        "lease_id": lease_id,
+        "profile_id": profile_id,
+        "placement_index": placement_index,
+        "run_seconds": run_seconds,
+        "cleanup_seconds": cleanup_seconds,
+    }
+    try:
+        typer.echo(json.dumps(ctx.obj.submit(journal, launch)))
+    except (FoundryError, OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from None
+
+
+@foundry_app.command("status")
+def foundry_status(
+    ctx: typer.Context,
+    journal: Annotated[Path, typer.Option(help="Durable state file created by submit.")],
+):
+    """Read lifecycle status for the saved operation, lease, and profile."""
+    from mlx_foundry.foundry_control import FoundryError
+
+    try:
+        typer.echo(json.dumps(ctx.obj.status(journal)))
+    except (FoundryError, OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from None
 
 
 if __name__ == "__main__":

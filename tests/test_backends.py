@@ -1,6 +1,7 @@
 """Unit tests for MLX Foundry multi-backend architecture."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +13,26 @@ from mlx_foundry.backends import (
     detect_backend,
     get_backend,
 )
+from mlx_foundry.convert import convert_model
+
+PINNED_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("backend_class", [MfluxBackend, LiteRTBackend])
+def test_unsupported_backends_reject_pinned_requests(backend_class, tmp_path):
+    backend = backend_class()
+    with pytest.raises(ValueError, match="does not support pinned revisions"):
+        convert_model("org/model", output_dir=tmp_path, backend=backend.name, revision=PINNED_COMMIT)
+    with pytest.raises(ValueError, match="does not support pinned revisions"):
+        backend.convert("org/model", output_dir=tmp_path, revision=PINNED_COMMIT)
+
+
+def test_detect_backend_queries_the_pinned_revision():
+    info = SimpleNamespace(pipeline_tag="image-text-to-text", tags=[])
+    with patch("huggingface_hub.model_info", return_value=info) as model_info:
+        assert get_backend("org/model", revision=PINNED_COMMIT).name == "mlx_vlm"
+
+    model_info.assert_called_once_with("org/model", revision=PINNED_COMMIT)
 
 
 def test_detect_backend_diffusion_names():
