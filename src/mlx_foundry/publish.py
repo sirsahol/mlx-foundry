@@ -21,6 +21,8 @@ def publish_model(
     private: bool = False,
     cleanup: bool = True,
     base_model_relation: str = DEFAULT_BASE_MODEL_RELATION,
+    *,
+    revision: str | None = None,
 ) -> str:
     """Publish a converted MLX model to HuggingFace Hub.
 
@@ -49,7 +51,7 @@ def publish_model(
 
     # Fetch source model info for tags
     try:
-        source_info = fetch_model_info(source_model)
+        source_info = fetch_model_info(source_model, revision=revision)
     except Exception as e:  # noqa: BLE001
         console.print(f"[yellow]Warning: Could not fetch source model info: {e}[/yellow]")
         source_info = {

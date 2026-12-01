@@ -26,6 +26,8 @@ class BaseBackend(ABC):
         quants: list[int],
         output_dir: Path,
         force: bool = False,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> list[ConversionResult]:
         """Convert a model to MLX format at specified quantization levels."""

@@ -47,6 +47,7 @@ class ConversionResult:
     output_size_bytes: int
     timestamp: str  # ISO 8601
     base_model_relation: str = DEFAULT_BASE_MODEL_RELATION
+    source_revision: str | None = None
 
 
 @dataclass

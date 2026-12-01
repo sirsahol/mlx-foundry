@@ -28,6 +28,8 @@ class MLXLMBackend(BaseBackend):
         quants: list[int] = DEFAULT_QUANTS,
         output_dir: Path | None = None,
         force: bool = False,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> list[ConversionResult]:
         """Convert an LLM to MLX format using mlx_lm.convert."""
@@ -35,6 +37,8 @@ class MLXLMBackend(BaseBackend):
         from mlx_foundry.convert import convert_model
 
         target_dir = output_dir if output_dir is not None else DEFAULT_OUTPUT_DIR
+        if revision is not None:
+            return convert_model(model_id, quants, target_dir, force, backend=self.name, revision=revision)
         return convert_model(model_id=model_id, quants=quants, output_dir=target_dir, force=force)
 
     def benchmark(
