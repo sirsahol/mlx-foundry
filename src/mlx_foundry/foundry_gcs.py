@@ -3,11 +3,13 @@
 from collections.abc import Callable
 from datetime import datetime, timezone
 from hashlib import sha256
+from http.client import RemoteDisconnected
 import json
 import os
 from pathlib import Path
 import re
 import stat
+from time import sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -63,23 +65,32 @@ class GCS:
         self.open = opener or build_opener(_NoRedirect()).open
 
     def _call(self, endpoint: str, expires: datetime, *, data=None, size=None):
-        seconds = (expires - datetime.now(timezone.utc)).total_seconds()
-        if seconds <= 0:
-            raise TimeoutError("MLX worker lease has expired")
         headers = {"Authorization": f"Bearer {self.token}", "Accept-Encoding": "identity"}
         if data is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
         request = Request(f"{_ORIGIN}{endpoint}", data=data, headers=headers)
-        try:
-            return self.open(request, timeout=min(60, seconds))
-        except HTTPError as error:
-            code = error.code
-            error.close()
-            if code in {404, 412}:
-                raise FileNotFoundError if code == 404 else FileExistsError from None
-            raise OSError("Cloud Storage rejected the MLX artifact request") from None
-        except URLError:
-            raise OSError("Cloud Storage MLX artifact request failed") from None
+        # Upload responses can be ambiguous. The worker reconciles them by
+        # checking the create-only object and its generation on restart.
+        delays = (0,) if data is not None else (0, 0.25, 1)
+        for delay in delays:
+            seconds = (expires - datetime.now(timezone.utc)).total_seconds()
+            if seconds <= delay:
+                raise TimeoutError("MLX worker lease has expired")
+            if delay:
+                sleep(delay)
+            try:
+                return self.open(request, timeout=min(60, seconds - delay))
+            except HTTPError as error:
+                code = error.code
+                error.close()
+                if code in {404, 412}:
+                    raise FileNotFoundError if code == 404 else FileExistsError from None
+                if data is not None or code not in {408, 429, 500, 502, 503, 504}:
+                    raise OSError("Cloud Storage rejected the MLX artifact request") from None
+            except (URLError, RemoteDisconnected, TimeoutError, ConnectionError):
+                if data is not None:
+                    break
+        raise OSError("Cloud Storage MLX artifact request failed")
 
     def _object(self, path: str) -> str:
         return f"/storage/v1/b/{self.bucket}/o/{quote(self.prefix + '/' + path, safe='')}"

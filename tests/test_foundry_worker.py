@@ -223,8 +223,9 @@ def test_gcs_workload_requires_reviewed_private_prefix():
         worker()._workload(work)
 
 
-@pytest.mark.parametrize("failure", [None, "partial", "lost-finalize"])
+@pytest.mark.parametrize("failure", [None, "partial", "lost-finalize", "transient-read"])
 def test_gcs_worker_publishes_manifest_last_and_verifies_pinned_bytes(tmp_path, failure):
+    from http.client import RemoteDisconnected
     from io import BytesIO
     from urllib.error import HTTPError
     from urllib.parse import parse_qs, unquote, urlsplit
@@ -269,6 +270,9 @@ def test_gcs_worker_publishes_manifest_last_and_verifies_pinned_bytes(tmp_path, 
                 raise OSError("final response lost")
         else:
             name = unquote(address.path.removeprefix(f"/storage/v1/b/{bucket}/o/"))
+            if fail == "transient-read":
+                fail = None
+                raise RemoteDisconnected("response interrupted")
             if name not in objects:
                 raise HTTPError(request.full_url, 404, "", {}, None)
             generation, data = objects[name]
@@ -281,7 +285,7 @@ def test_gcs_worker_publishes_manifest_last_and_verifies_pinned_bytes(tmp_path, 
         }).encode())
 
     storage = GCS(location, "test-token", open_request)
-    if failure:
+    if failure in {"partial", "lost-finalize"}:
         with pytest.raises(OSError):
             worker().run_conversion(work, tmp_path, tmp_path, None, convert=converter(), gcs=storage)
         assert not list(tmp_path.glob("*.json"))
