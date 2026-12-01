@@ -210,3 +210,93 @@ def test_reviewed_benchmark_is_captured_for_each_variant(tmp_path):
     assert saved["benchmarks"]["4"]["tokens_per_second"] == 4.5
     assert saved["benchmarks"]["8"]["tokens_per_second"] == 8.5
     assert saved["benchmarks"]["4"]["num_runs"] == 5
+
+
+def test_gcs_workload_requires_reviewed_private_prefix():
+    work = intent()
+    work["workload"]["mlx"]["output"] = "gs://gpu-worker-foundry-28471-mlx-test/mlx-foundry/test"
+    binding, _ = worker()._workload(work)
+    assert binding["version"] == 2
+    assert binding["artifact_repo"] == work["workload"]["mlx"]["output"]
+    work["workload"]["mlx"]["output"] += "/../other"
+    with pytest.raises(ValueError):
+        worker()._workload(work)
+
+
+@pytest.mark.parametrize("failure", [None, "partial", "lost-finalize"])
+def test_gcs_worker_publishes_manifest_last_and_verifies_pinned_bytes(tmp_path, failure):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    from mlx_foundry.foundry_gcs import GCS
+
+    location = "gs://gpu-worker-foundry-28471-mlx-test/mlx-foundry/test"
+    bucket = "gpu-worker-foundry-28471-mlx-test"
+    work = intent()
+    work["workload"]["mlx"]["output"] = location
+    objects = {}
+    uploads = []
+    reads = []
+    fail = failure
+
+    def open_request(request, timeout):
+        nonlocal fail
+        address = urlsplit(request.full_url)
+        query = parse_qs(address.query)
+        assert address.netloc == "storage.googleapis.com"
+        assert request.get_header("Authorization") == "Bearer test-token"
+        assert timeout > 0
+        if request.get_method() == "POST":
+            assert address.path == f"/upload/storage/v1/b/{bucket}/o"
+            assert query["ifGenerationMatch"] == ["0"]
+            assert query["uploadType"] == ["media"]
+            name = query["name"][0]
+            if name in objects:
+                raise HTTPError(request.full_url, 412, "", {}, None)
+            if fail == "partial" and uploads:
+                fail = None
+                raise OSError("mid-upload interruption")
+            if name.endswith("/manifest.json"):
+                assert all(upload in reads for upload in uploads)
+            data = request.data.read() if hasattr(request.data, "read") else request.data
+            assert int(request.get_header("Content-length")) == len(data)
+            generation = str(len(uploads) + 100)
+            objects[name] = (generation, data)
+            uploads.append(name)
+            if fail == "lost-finalize" and name.endswith("/manifest.json"):
+                fail = None
+                raise OSError("final response lost")
+        else:
+            name = unquote(address.path.removeprefix(f"/storage/v1/b/{bucket}/o/"))
+            if name not in objects:
+                raise HTTPError(request.full_url, 404, "", {}, None)
+            generation, data = objects[name]
+            if query.get("alt") == ["media"]:
+                assert query["generation"] == query["ifGenerationMatch"] == [generation]
+                reads.append(name)
+                return BytesIO(data)
+        return BytesIO(json.dumps({
+            "bucket": bucket, "name": name, "generation": generation, "size": str(len(data)),
+        }).encode())
+
+    storage = GCS(location, "test-token", open_request)
+    if failure:
+        with pytest.raises(OSError):
+            worker().run_conversion(work, tmp_path, tmp_path, None, convert=converter(), gcs=storage)
+        assert not list(tmp_path.glob("*.json"))
+    receipt = worker().run_conversion(work, tmp_path, tmp_path, None, convert=converter(), gcs=storage)
+    saved = json.loads(receipt.read_text())
+    assert uploads[-1].endswith("/manifest.json")
+    assert len(uploads) == len({entry["sha256"] for entry in saved["files"]}) + 1
+    assert saved["artifact_generation"] == objects[uploads[-1]][0]
+    assert all(name in reads for name in uploads)
+    assert worker().run_conversion(work, tmp_path, tmp_path, None, gcs=storage) == receipt
+    assert len(uploads) == len(objects)
+
+    shard = next(entry for entry in saved["files"] if entry["path"].endswith(".safetensors"))
+    name = next(name for name in objects if name.endswith("/" + shard["sha256"]))
+    generation, data = objects[name]
+    objects[name] = generation, b"x" * len(data)
+    with pytest.raises(ValueError, match="digest"):
+        worker().run_conversion(work, tmp_path, tmp_path, None, gcs=storage)

@@ -1,6 +1,7 @@
 """Execute an MLX workload handed off by the trusted Foundry worker runner."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -15,6 +16,7 @@ from typing import Any
 from mlx_foundry.config import VALID_QUANTS
 from mlx_foundry.downloader import validate_revision
 from mlx_foundry.foundry_control import _expiry, _write_once
+from mlx_foundry.foundry_gcs import GCS, PATH_PART, location_parts, mounted_token, valid_generation
 from mlx_foundry.utils import read_conversion_metadata
 
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
@@ -48,6 +50,9 @@ def _workload(intent: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
         location = conversion["output"]
         benchmark = conversion["benchmark"]
         expires = _expiry(intent["expires_at"])
+        gcs = location.startswith("gs://")
+        if gcs:
+            location_parts(location)
         if (
             intent["version"] != 1 or workload["kind"] != "mlx-foundry"
             or any(
@@ -55,7 +60,8 @@ def _workload(intent: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
                 for value in identity.values()
             )
             or not _REPO.fullmatch(source) or model.get("file")
-            or not location.startswith("hf://") or not _REPO.fullmatch(location[5:])
+            or (not gcs and (not location.startswith("hf://") or not _REPO.fullmatch(location[5:])))
+            or (gcs and (benchmark or 16 in bits))
             or not isinstance(bits, list) or not bits
             or any(type(bit) is not int or bit not in VALID_QUANTS for bit in bits)
             or len(set(bits)) != len(bits)
@@ -69,15 +75,16 @@ def _workload(intent: dict[str, Any]) -> tuple[dict[str, Any], datetime]:
     from huggingface_hub.utils import validate_repo_id
 
     validate_repo_id(source)
-    validate_repo_id(location[5:])
+    if not gcs:
+        validate_repo_id(location[5:])
     if backend not in {"mlx_lm", "mlx_vlm"}:
         raise ValueError("Foundry worker requires a backend that supports immutable source revisions")
     if benchmark and backend != "mlx_lm":
         raise ValueError("Foundry worker benchmark requires mlx_lm")
 
     return {
-        "version": 1, **identity, "source_model": source, "source_revision": revision,
-        "backend": backend, "quant_bits": sorted(bits), "artifact_repo": location[5:],
+        "version": 2 if gcs else 1, **identity, "source_model": source, "source_revision": revision,
+        "backend": backend, "quant_bits": sorted(bits), "artifact_repo": location if gcs else location[5:],
         "benchmark_requested": benchmark,
     }, expires
 
@@ -151,48 +158,9 @@ def _verify_remote(
 ) -> None:
     validate_revision(commit)
     repo = binding["artifact_repo"]
-    if any(manifest.get(key) != value for key, value in binding.items()):
-        raise ValueError("remote MLX artifact manifest does not match the worker intent")
     if hf.repo_info(repo, revision=commit).sha != commit:
         raise ValueError("Hugging Face did not confirm the immutable artifact commit")
-
-    entries = manifest.get("files")
-    if not isinstance(entries, list) or not entries:
-        raise ValueError("remote MLX artifact manifest has no files")
-    files = {}
-    variants = {f"{bit}bit" for bit in binding["quant_bits"]}
-    for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {"path", "size", "sha256"}:
-            raise ValueError("remote MLX artifact manifest has an invalid file entry")
-        name, size, digest = entry["path"], entry["size"], entry["sha256"]
-        if not isinstance(name, str) or not isinstance(digest, str):
-            raise ValueError("remote MLX artifact manifest has an invalid file entry")
-        relative = PurePosixPath(name)
-        if (
-            not name.startswith(prefix + "/") or len(relative.parts) < 4
-            or relative.parts[2] not in variants or name != relative.as_posix()
-            or any(part.startswith(".") for part in relative.parts)
-            or name in files or type(size) is not int or size < 0 or not _SHA.fullmatch(digest)
-        ):
-            raise ValueError("remote MLX artifact manifest has an invalid file entry")
-        files[name] = size, digest
-    for bit in binding["quant_bits"]:
-        variant = f"{prefix}/{bit}bit/"
-        if (
-            not {variant + "config.json", variant + "conversion_metadata.json"}.issubset(files)
-            or not any(
-                name.startswith(variant) and name.endswith(".safetensors") and size > 8
-                for name, (size, _) in files.items()
-            )
-        ):
-            raise ValueError("remote MLX artifact manifest is missing a reviewed variant")
-    benchmarks = manifest.get("benchmarks")
-    expected = {str(bit) for bit in binding["quant_bits"]} if binding["benchmark_requested"] else set()
-    if not isinstance(benchmarks, dict) or set(benchmarks) != expected:
-        raise ValueError("remote MLX artifact manifest is missing a reviewed benchmark")
-    for benchmark in benchmarks.values():
-        _check_benchmark(benchmark)
-
+    files = _manifest_entries(binding, prefix, manifest)
     paths = list(files)
     for start in range(0, len(paths), 50):
         _ensure_active(expires)
@@ -200,7 +168,7 @@ def _verify_remote(
         found = {entry.path: entry for entry in hf.get_paths_info(repo, batch, revision=commit)}
         for name in batch:
             _ensure_active(expires)
-            size, digest = files[name]
+            size, digest, _ = files[name]
             remote = found.get(name)
             if remote is None or remote.size != size:
                 raise ValueError("published MLX file is missing or a different size")
@@ -213,6 +181,56 @@ def _verify_remote(
                 raise ValueError("published MLX file digest does not match")
 
 
+def _manifest_entries(
+    binding: dict[str, Any], prefix: str, manifest: dict[str, Any],
+) -> dict[str, tuple[int, str, str]]:
+    if any(manifest.get(key) != value for key, value in binding.items()):
+        raise ValueError("remote MLX artifact manifest does not match the worker intent")
+    gcs = binding["version"] == 2
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or not entries or (gcs and len(entries) > 500):
+        raise ValueError("remote MLX artifact manifest has no files")
+    files = {}
+    variants = {f"{bit}bit" for bit in binding["quant_bits"]}
+    fields = {"path", "size", "sha256", "generation"} if gcs else {"path", "size", "sha256"}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != fields:
+            raise ValueError("remote MLX artifact manifest has an invalid file entry")
+        name, size, digest = entry["path"], entry["size"], entry["sha256"]
+        if not isinstance(name, str) or not isinstance(digest, str):
+            raise ValueError("remote MLX artifact manifest has an invalid file entry")
+        generation = entry.get("generation", "")
+        relative = PurePosixPath(name)
+        if (
+            not name.startswith(prefix + "/") or len(relative.parts) < 4
+            or relative.parts[2] not in variants or name != relative.as_posix()
+            or any(part.startswith(".") for part in relative.parts)
+            or name in files or type(size) is not int or size < 0 or not _SHA.fullmatch(digest)
+            or (gcs and (len(name) > 512 or not valid_generation(generation)
+                        or any(not PATH_PART.fullmatch(part) for part in relative.parts)))
+        ):
+            raise ValueError("remote MLX artifact manifest has an invalid file entry")
+        files[name] = size, digest, generation
+    for bit in binding["quant_bits"]:
+        variant = f"{prefix}/{bit}bit/"
+        if (
+            not {variant + "config.json", variant + "conversion_metadata.json"}.issubset(files)
+            or not any(
+                name.startswith(variant) and name.endswith(".safetensors") and size > 8
+                for name, (size, _, _) in files.items()
+            )
+        ):
+            raise ValueError("remote MLX artifact manifest is missing a reviewed variant")
+    benchmarks = manifest.get("benchmarks")
+    expected = {str(bit) for bit in binding["quant_bits"]} if binding["benchmark_requested"] else set()
+    if not isinstance(benchmarks, dict) or set(benchmarks) != expected:
+        raise ValueError("remote MLX artifact manifest is missing a reviewed benchmark")
+    for benchmark in benchmarks.values():
+        _check_benchmark(benchmark)
+
+    return files
+
+
 def _check_benchmark(value: dict[str, Any]) -> None:
     if not isinstance(value, dict):
         raise ValueError("MLX benchmark did not produce valid metrics")
@@ -220,6 +238,98 @@ def _check_benchmark(value: dict[str, Any]) -> None:
         metric = value.get(name)
         if type(metric) not in {int, float} or not math.isfinite(metric) or metric <= 0:
             raise ValueError("MLX benchmark did not produce valid metrics")
+
+
+@contextmanager
+def _converted_files(
+    binding: dict[str, Any], prefix: str, expires: datetime, work_dir: Path,
+    convert: Callable[..., list[Any]] | None, benchmark: Callable[..., Any] | None,
+) -> Iterator[tuple[dict[str, Any], dict[str, Path]]]:
+    if convert is None:
+        from mlx_foundry.convert import convert_model as convert
+    if benchmark is None and binding["benchmark_requested"]:
+        from mlx_foundry.benchmark import run_benchmark as benchmark
+    with tempfile.TemporaryDirectory(dir=work_dir, prefix="mlx-foundry-") as directory:
+        output = Path(directory)
+        conversions = convert(
+            model_id=binding["source_model"], revision=binding["source_revision"],
+            quants=list(binding["quant_bits"]), backend=binding["backend"], output_dir=output,
+        )
+        actual_bits = [result.quant_bits for result in conversions]
+        if any(type(bit) is not int for bit in actual_bits) or sorted(actual_bits) != binding["quant_bits"]:
+            raise RuntimeError("MLX conversion did not produce all reviewed variants")
+        files = {}
+        benchmarks = {}
+        for result in conversions:
+            _ensure_active(expires)
+            variant = _artifact_files(result, output, binding, prefix)
+            if benchmark is not None and binding["benchmark_requested"]:
+                if Path(result.output_path, "benchmark_results.json").exists():
+                    raise ValueError("MLX output contains unverified benchmark data")
+                metrics = benchmark(result.output_path)
+                summary = {
+                    name: getattr(metrics, name)
+                    for name in ("tokens_per_second", "time_to_first_token_ms", "peak_memory_mb", "num_runs")
+                }
+                _check_benchmark(summary)
+                if metrics.quant_bits != result.quant_bits:
+                    raise ValueError("MLX benchmark does not match the reviewed variant")
+                benchmarks[str(result.quant_bits)] = summary
+                variant = _artifact_files(result, output, binding, prefix)
+            files.update(variant)
+        yield {**binding, "files": [], "benchmarks": benchmarks}, files
+
+
+def _run_gcs(
+    storage: GCS, binding: dict[str, Any], prefix: str, receipt: Path,
+    work_dir: Path, expires: datetime, convert: Callable[..., list[Any]] | None,
+) -> Path:
+    manifest_path = f"{prefix}/manifest.json"
+    saved = _read_document(receipt) if receipt.exists() else None
+    if saved is not None:
+        generation = saved.pop("artifact_generation", "")
+    else:
+        existing = storage.current(manifest_path, expires)
+        generation = existing[0] if existing is not None else ""
+        if not generation:
+            with _converted_files(binding, prefix, expires, work_dir, convert, None) as (manifest, files):
+                for name, path in sorted(files.items()):
+                    _ensure_active(expires)
+                    size, digest = _file_digest(path)
+                    object_path = f"{prefix}/blobs/{digest}"
+                    with path.open("rb") as stream:
+                        pin = storage.create(object_path, stream, size, expires)
+                    if pin is None:
+                        existing = storage.current(object_path, expires)
+                        if existing is None or existing[1] != size:
+                            raise ValueError("existing Cloud Storage artifact conflicts with MLX output")
+                        pin = existing[0]
+                    storage.verify(object_path, pin, size, digest, expires)
+                    manifest["files"].append({"path": name, "size": size, "sha256": digest, "generation": pin})
+                _manifest_entries(binding, prefix, manifest)
+                data = json.dumps(manifest, sort_keys=True, allow_nan=False).encode()
+                if len(data) > _MAX_MANIFEST - 256:
+                    raise ValueError("MLX artifact manifest exceeds its size limit")
+                generation = storage.create(manifest_path, data, len(data), expires)
+                if generation is None:
+                    existing = storage.current(manifest_path, expires)
+                    if existing is None:
+                        raise ValueError("Cloud Storage did not confirm the finalized MLX manifest")
+                    generation = existing[0]
+
+    manifest = storage.document(manifest_path, generation, expires)
+    if saved is not None and saved != manifest:
+        raise ValueError("existing MLX receipt conflicts with the published manifest")
+    checked = set()
+    for size, digest, pin in _manifest_entries(binding, prefix, manifest).values():
+        if (size, digest, pin) not in checked:
+            storage.verify(f"{prefix}/blobs/{digest}", pin, size, digest, expires)
+            checked.add((size, digest, pin))
+    _ensure_active(expires)
+    value = {**manifest, "artifact_generation": generation}
+    if saved is None and not _write_once(receipt, value) and _read_document(receipt) != value:
+        raise RuntimeError("existing MLX receipt conflicts with the verified publication")
+    return receipt
 
 
 def run_conversion(
@@ -230,6 +340,7 @@ def run_conversion(
     *,
     convert: Callable[..., list[Any]] | None = None,
     benchmark: Callable[..., Any] | None = None,
+    gcs: GCS | None = None,
 ) -> Path:
     """Publish the exact reviewed variants and commit a durable receipt."""
     from huggingface_hub import CommitOperationAdd
@@ -241,6 +352,11 @@ def run_conversion(
     repo = binding["artifact_repo"]
     manifest_name = f"{prefix}/manifest.json"
     receipt = receipt_dir / f"{key}.json"
+    if binding["version"] == 2:
+        storage = gcs if gcs is not None else GCS(repo, mounted_token(os.environ["MLX_GCS_TOKEN_FILE"]))
+        if (storage.bucket, storage.prefix) != location_parts(repo):
+            raise ValueError("Cloud Storage client does not match the worker intent")
+        return _run_gcs(storage, binding, prefix, receipt, work_dir, expires, convert)
     if receipt.exists():
         saved = _read_document(receipt)
         commit = saved.pop("artifact_commit", "")
@@ -259,39 +375,7 @@ def run_conversion(
         validate_revision(commit)
         manifest = _read_document(Path(hf.hf_hub_download(repo, manifest_name, revision=commit)))
     else:
-        if convert is None:
-            from mlx_foundry.convert import convert_model as convert
-        if benchmark is None and binding["benchmark_requested"]:
-            from mlx_foundry.benchmark import run_benchmark as benchmark
-        with tempfile.TemporaryDirectory(dir=work_dir, prefix="mlx-foundry-") as directory:
-            output = Path(directory)
-            conversions = convert(
-                model_id=binding["source_model"], revision=binding["source_revision"],
-                quants=list(binding["quant_bits"]), backend=binding["backend"], output_dir=output,
-            )
-            actual_bits = [result.quant_bits for result in conversions]
-            if any(type(bit) is not int for bit in actual_bits) or sorted(actual_bits) != binding["quant_bits"]:
-                raise RuntimeError("MLX conversion did not produce all reviewed variants")
-            files = {}
-            benchmarks = {}
-            for result in conversions:
-                _ensure_active(expires)
-                variant = _artifact_files(result, output, binding, prefix)
-                if benchmark is not None and binding["benchmark_requested"]:
-                    if Path(result.output_path, "benchmark_results.json").exists():
-                        raise ValueError("MLX output contains unverified benchmark data")
-                    metrics = benchmark(result.output_path)
-                    summary = {
-                        name: getattr(metrics, name)
-                        for name in ("tokens_per_second", "time_to_first_token_ms", "peak_memory_mb", "num_runs")
-                    }
-                    _check_benchmark(summary)
-                    if metrics.quant_bits != result.quant_bits:
-                        raise ValueError("MLX benchmark does not match the reviewed variant")
-                    benchmarks[str(result.quant_bits)] = summary
-                    variant = _artifact_files(result, output, binding, prefix)
-                files.update(variant)
-            manifest = {**binding, "files": [], "benchmarks": benchmarks}
+        with _converted_files(binding, prefix, expires, work_dir, convert, benchmark) as (manifest, files):
             operations = []
             for name, path in sorted(files.items()):
                 _ensure_active(expires)
@@ -331,7 +415,8 @@ def main() -> None:
         intent = json.loads(data)
         if not isinstance(intent, dict):
             raise ValueError
-        hf = HfApi(endpoint="https://huggingface.co", token=os.environ["HF_TOKEN"])
+        binding, _ = _workload(intent)
+        hf = HfApi(endpoint="https://huggingface.co", token=os.environ["HF_TOKEN"]) if binding["version"] == 1 else None
         run_conversion(intent, Path(sys.argv[1]), Path(sys.argv[2]), hf)
     except Exception:
         raise SystemExit("Foundry MLX conversion or verified publication failed") from None
