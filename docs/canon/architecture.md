@@ -1,7 +1,7 @@
 # MLX Foundry: Architecture Topology and System Canon
 
 > **Positioning:** CLI and library pipeline for converting, quantizing, benchmarking, and publishing Hugging Face models to Apple MLX and LiteRT formats.
-> **Target Hardware:** Apple Silicon Unified Memory (M1/M2/M3/M4) governed by `wardstone`.
+> **Target Hardware:** Apple Silicon Unified Memory (M1/M2/M3/M4), with optional `wardstone` hardware governance when installed.
 > **License:** MIT.
 
 ---
@@ -51,9 +51,9 @@ flowchart TD
 | `mflux` | Auto / Explicit | `*-mlx-{quant}bit/` | Diffusion transformers via `mflux-save`. |
 | `litert` | Explicit Only | `*-litertlm-{quant}bit/` | Google AI Edge FlatBuffers via `ai-edge-torch`; fails closed if absent. |
 
-### C. Snapshot Acquisition and Storage Hygiene (`downloader.py`, `batch_convert.py`)
+### C. Snapshot Acquisition, Storage Hygiene, and Built-in Cleanup (`downloader.py`, `batch_convert.py`, `publish.py`)
 * Downloads exclude non-MLX weights (`*.onnx`, `*.bin`, `*.pt`, `*.msgpack`, `*.h5`, `*.tflite`, `*.ot`) and symlink `pytorch_model-*.safetensors` shards to `model-*.safetensors` when required.
-* Supports accelerated multi-connection fetching via `aria2c` (disableable with `MLX_FOUNDRY_NO_ARIA2=1`) and optional unquantized cache pruning (`--prune-source-cache`).
+* Supports accelerated multi-connection fetching via `aria2c` (disableable with `MLX_FOUNDRY_NO_ARIA2=1`) and built-in cleanup: `publish_model` removes local converted artifacts after Hub upload by default (`cleanup=True`, overrideable with `--no-cleanup`), `prune_source_cache` (`--prune-source-cache`) removes unquantized Hugging Face source snapshots after conversion, and `cleanup_model_cache` purges cached snapshots per model during batch runs.
 
 ### D. Model Card Generation and Hub Publishing (`card.py`, `publish.py`)
 * `generate_model_card` renders Jinja2 templates (`templates/model_card.md.j2`) separating measured `benchmark_results.json` metrics from heuristic hardware sizing matrices.

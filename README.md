@@ -17,7 +17,7 @@
 - **One-Command Hub Publishing**: Create repositories, assign appropriate tags (`mlx`, `safetensors`, `conversational`, etc.), and upload with automatic cleanup.
 - **Social Post Generation**: Instantly create ready-to-share summaries formatted for X/Twitter and Reddit (`r/LocalLLaMA`).
 - **Optional LiteRT-LM Export**: Compile Gemma, Llama, Qwen, and Phi checkpoints to Google AI Edge `.litertlm` flatbuffers when `ai-edge-torch` is installed. The backend fails closed if the compiler is absent; it never writes placeholder weights or invented benchmark numbers.
-- **Hardware-Governed Single-Slot Execution**: Integrates `wardstone` (`ThermalResourceGovernor` and `SlotLease`) to protect Unified Memory and coordinate Metal GPU ownership cleanly.
+- **Built-in Cleanup and Optional Resource Governance**: Includes local output cleanup after Hub upload (`cleanup=True`, disable with `--no-cleanup`), Hugging Face source cache pruning (`--prune-source-cache` / `cleanup_model_cache`), and fallback `gc.collect()` memory reclamation out of the box. Optionally integrates `wardstone` (`ThermalResourceGovernor`, `SlotLease`, and accelerator cache flushing) when installed in the runtime environment.
 
 ---
 
@@ -178,3 +178,7 @@ Contributions, issues, and feature requests are welcome! Feel free to check the 
 ## License
 
 Distributed under the MIT License. See [LICENSE](LICENSE) for more information.
+
+### Cleanup and governance
+
+MLX Foundry includes built-in resource cleanup across its standalone workflows (`shutil.rmtree` cleanup of local converted weights after Hub upload unless `--no-cleanup` is passed, `prune_source_cache` / `cleanup_model_cache` for cached Hugging Face snapshots, and fallback `gc.collect()` cache flushing in `try/finally` blocks during conversion and benchmarking). Optional `wardstone` governance tooling (`ThermalResourceGovernor`, `SlotLease`, and accelerator cache flushing) can coordinate workstation-wide thermal and single-slot Metal GPU policies when installed, but is not required for standalone execution or built-in cleanup.

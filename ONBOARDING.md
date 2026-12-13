@@ -33,7 +33,7 @@ ln -sf "$(pwd)/.venv/bin/mlx-foundry" ~/.local/bin/mlx-foundry
 
 ## 3. Verification Runbook
 
-Run unit tests (offline mocked suite, `$0` external API cost), linter, DSP graph integrity, and Engineering Canon audits:
+Run unit tests (offline mocked suite, `$0` external API cost), linter, dependency graph integrity, and boundary audits:
 
 ```bash
 .venv/bin/pytest -v
