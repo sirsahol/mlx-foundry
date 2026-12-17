@@ -2,6 +2,7 @@
 
 import gc
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -33,12 +34,14 @@ from mlx_foundry.utils import (
     get_disk_free_gb,
     get_mlx_lm_version,
     now_iso,
+    pinned_conversion_command,
+    read_conversion_metadata,
 )
 
 console = Console()
 
 
-def estimate_required_space_gb(model_id: str, quants: list[int]) -> float:
+def estimate_required_space_gb(model_id: str, quants: list[int], *, revision: str | None = None) -> float:
     """Estimate disk space required for conversion.
 
     Rough heuristic:
@@ -59,7 +62,7 @@ def estimate_required_space_gb(model_id: str, quants: list[int]) -> float:
     try:
         from huggingface_hub import model_info
 
-        info = model_info(model_id)
+        info = model_info(model_id, revision=revision)
         if info.siblings:
             for sibling in info.siblings:
                 if getattr(sibling, "size", None):
@@ -247,6 +250,8 @@ def convert_model(
     force: bool = False,
     backend: str = "auto",
     prune_source_cache: bool = False,
+    *,
+    revision: str | None = None,
 ) -> list[ConversionResult]:
     """Convert a HuggingFace model to MLX format at multiple quantization levels.
 
@@ -257,7 +262,9 @@ def convert_model(
     """
     from mlx_foundry.backends import get_backend
 
-    resolved_backend = get_backend(model_id, backend)
+    resolved_backend = get_backend(model_id, backend, revision=revision)
+    if revision is not None and resolved_backend.name not in {"mlx_lm", "mlx_vlm"}:
+        raise ValueError(f"{resolved_backend.name} does not support pinned revisions")
     if resolved_backend.name not in {"mflux", "mlx_vlm", "litert"}:
         validate_quants(quants)
 
@@ -276,7 +283,7 @@ def convert_model(
     try:
         if resolved_backend.name in {"mflux", "mlx_vlm", "litert"}:
             results = resolved_backend.convert(
-                model_id=model_id, quants=quants, output_dir=output_dir, force=force
+                model_id=model_id, quants=quants, output_dir=output_dir, force=force, revision=revision
             )
             if prune_source_cache and results:
                 from mlx_foundry.downloader import prune_source_cache as do_prune
@@ -288,7 +295,7 @@ def convert_model(
         model_name = model_id.split("/")[-1]
 
         # Check disk space
-        required_gb = estimate_required_space_gb(model_id, quants)
+        required_gb = estimate_required_space_gb(model_id, quants, revision=revision)
         available_gb = get_disk_free_gb(
             output_dir.parent if output_dir.parent.exists() else Path.home()
         )
@@ -312,6 +319,7 @@ def convert_model(
 
             snapshot_path = download_model_snapshot(
                 model_id,
+                revision=revision,
                 ignore_patterns=[
                     "*.onnx",
                     "*.onnx_data",
@@ -327,8 +335,16 @@ def convert_model(
             if snapshot_path and snapshot_path.is_dir():
                 ensure_safetensors_symlinks(snapshot_path)
                 hf_path_arg = str(snapshot_path)
+            elif revision is not None:
+                raise FileNotFoundError(f"Pinned snapshot directory is missing for {model_id}@{revision}")
         except Exception as e:  # noqa: BLE001
+            if revision is not None:
+                raise
             console.print(f"[yellow]Warning: Pre-download snapshot check skipped: {e}[/yellow]")
+
+        engine_env = None
+        if revision is not None:
+            engine_env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 
         for quant in sorted(quants):
             quant_label = f"{quant}bit"
@@ -336,28 +352,26 @@ def convert_model(
 
             if output_path.exists():
                 if not force:
-                    meta_path = output_path / "conversion_metadata.json"
-                    if meta_path.exists():
-                        try:
-                            with open(meta_path) as f:
-                                meta = json.load(f)
-                            results.append(
-                                ConversionResult(
-                                    source_model=model_id,
-                                    output_path=output_path,
-                                    quant_bits=quant,
-                                    mlx_lm_version=meta.get("mlx_lm_version", ""),
-                                    conversion_time_seconds=meta.get("conversion_time_seconds", 0.0),
-                                    output_size_bytes=meta.get("output_size_bytes", dir_size_bytes(output_path)),
-                                    timestamp=meta.get("timestamp", now_iso()),
-                                )
+                    meta = read_conversion_metadata(
+                        output_path, model_id=model_id, revision=revision, backend="mlx_lm", quant_bits=quant
+                    )
+                    if meta is not None:
+                        results.append(
+                            ConversionResult(
+                                source_model=model_id,
+                                output_path=output_path,
+                                quant_bits=quant,
+                                mlx_lm_version=meta.get("mlx_lm_version", ""),
+                                conversion_time_seconds=meta.get("conversion_time_seconds", 0.0),
+                                output_size_bytes=meta.get("output_size_bytes", dir_size_bytes(output_path)),
+                                timestamp=meta.get("timestamp", now_iso()),
+                                source_revision=meta.get("source_revision"),
                             )
-                            console.print(
-                                f"[green]✓[/green] Reusing existing {quant_label} conversion at {output_path}"
-                            )
-                            continue
-                        except (json.JSONDecodeError, OSError, TypeError):
-                            pass
+                        )
+                        console.print(
+                            f"[green]✓[/green] Reusing existing {quant_label} conversion at {output_path}"
+                        )
+                        continue
                     console.print(
                         f"[yellow]⚠ Skipping {quant_label}: "
                         f"output already exists at {output_path}. Use --force to overwrite.[/yellow]"
@@ -392,14 +406,19 @@ def convert_model(
                     text=True,
                     timeout=3600,  # 1 hour timeout
                     check=False,
+                    env=engine_env,
                 )
 
                 if result.returncode != 0:
+                    if revision is not None:
+                        result.check_returncode()
                     console.print(f"[red]✗ Conversion failed for {quant_label}[/red]")
                     console.print(f"[red]stderr: {result.stderr}[/red]")
                     continue
 
             except subprocess.TimeoutExpired:
+                if revision is not None:
+                    raise
                 console.print(f"[red]✗ Conversion timed out for {quant_label}[/red]")
                 continue
 
@@ -431,6 +450,12 @@ def convert_model(
                 "command": " ".join(reproduce_cmd),
                 "base_model_relation": "quantized",
             }
+            if revision is not None:
+                metadata.update(
+                    backend="mlx_lm",
+                    source_revision=revision,
+                    command=pinned_conversion_command(model_id, revision, "mlx_lm", quant),
+                )
 
             output_path.mkdir(parents=True, exist_ok=True)
             metadata_path = output_path / "conversion_metadata.json"
@@ -445,6 +470,7 @@ def convert_model(
                 conversion_time_seconds=round(elapsed, 2),
                 output_size_bytes=output_size,
                 timestamp=now_iso(),
+                source_revision=revision,
             )
             results.append(conversion_result)
 

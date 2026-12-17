@@ -56,6 +56,8 @@ def run_pipeline(
     backend: str = "auto",
     prune_source_cache: bool = False,
     base_model_relation: str = DEFAULT_BASE_MODEL_RELATION,
+    *,
+    revision: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run the full MLX Foundry pipeline."""
@@ -90,6 +92,7 @@ def run_pipeline(
         force=force,
         backend=backend,
         prune_source_cache=prune_source_cache,
+        revision=revision,
     )
     results["conversions"] = [r.__dict__ for r in conversion_results]
 
@@ -136,6 +139,7 @@ def run_pipeline(
                 benchmark_results=benchmark_results,  # All benchmarks for comparison
                 all_quant_repos=all_quant_repos,
                 base_model_relation=base_model_relation,
+                revision=revision,
             )
         except Exception as e:  # noqa: BLE001
             console.print(f"[yellow]⚠ Card generation failed for {cr.quant_bits}bit: {e}[/yellow]")
@@ -154,6 +158,7 @@ def run_pipeline(
                     private=private,
                     cleanup=cleanup,
                     base_model_relation=base_model_relation,
+                    revision=revision,
                 )
                 results["published"].append({"repo": hf_repo, "url": url})
             except Exception as e:  # noqa: BLE001

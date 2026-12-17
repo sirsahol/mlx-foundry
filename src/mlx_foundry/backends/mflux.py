@@ -48,20 +48,20 @@ class MfluxBackend(BaseBackend):
     name: str = "mflux"
 
     @classmethod
-    def can_handle(cls, model_id: str) -> bool:
+    def can_handle(cls, model_id: str, *, revision: str | None = None) -> bool:
         """Check if model is a diffusion/image generation pipeline."""
         model_id_lower = model_id.lower()
         if any(hint in model_id_lower for hint in DIFFUSION_ARCH_HINTS):
             return True
 
         local_path = Path(model_id)
-        if local_path.is_dir() and (local_path / "model_index.json").exists():
+        if revision is None and local_path.is_dir() and (local_path / "model_index.json").exists():
             return True
 
         try:
             from huggingface_hub import model_info
 
-            info = model_info(model_id)
+            info = model_info(model_id, revision=revision)
             tags = set(info.tags or [])
             if "diffusers" in tags or "text-to-image" in tags or "image-editing" in tags:
                 return True
@@ -82,9 +82,13 @@ class MfluxBackend(BaseBackend):
         quants: list[int] = DEFAULT_QUANTS,
         output_dir: Path | None = None,
         force: bool = False,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> list[ConversionResult]:
         """Convert and quantize a diffusion model to MLX format."""
+        if revision is not None:
+            raise ValueError(f"{self.name} does not support pinned revisions")
         target_dir = output_dir if output_dir is not None else DEFAULT_OUTPUT_DIR
         target_dir.mkdir(parents=True, exist_ok=True)
         model_name = model_id.split("/")[-1]

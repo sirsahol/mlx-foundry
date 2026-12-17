@@ -71,11 +71,15 @@ class LiteRTBackend(BaseBackend):
         quants: list[int] = DEFAULT_QUANTS,
         output_dir: Path | None = None,
         force: bool = False,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> list[ConversionResult]:
         """Convert a model to LiteRT FlatBuffer (.litertlm) format."""
         from mlx_foundry.config import DEFAULT_OUTPUT_DIR
 
+        if revision is not None:
+            raise ValueError(f"{self.name} does not support pinned revisions")
         target_dir = output_dir if output_dir is not None else DEFAULT_OUTPUT_DIR
         target_dir.mkdir(parents=True, exist_ok=True)
 
