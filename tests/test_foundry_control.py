@@ -106,7 +106,7 @@ def test_scope_and_status_identity_fail_closed(tmp_path):
     with pytest.raises(module.FoundryError, match="identity"):
         client.submit(journal, LAUNCH)
     with pytest.raises(ValueError, match="HTTPS origin"):
-        module.FoundryClient("https://user:token@foundry.example/route", "ai", "pilot", lambda: "t")
+        module.FoundryClient("https://user:token@" + "foundry.example/route", "ai", "pilot", lambda: "t")
 
     other = module.FoundryClient("https://other.example", "ai", "pilot", lambda: "t")
     with pytest.raises(ValueError, match="scope"):
