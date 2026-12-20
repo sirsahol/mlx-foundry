@@ -2,8 +2,14 @@
 
 from unittest.mock import patch
 
+import pytest
+from typer.testing import CliRunner
+
+from mlx_foundry.cli import app
 from mlx_foundry.config import ConversionResult
 from mlx_foundry.pipeline import run_pipeline
+
+PINNED_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 @patch("mlx_foundry.pipeline.convert_model")
@@ -55,3 +61,21 @@ def test_format_repo_name():
         format_repo_name("SirSahOl", "Qwen/Qwen-Image-2.1", 4, backend="mflux")
         == "SirSahOl/Qwen-Image-2.1-mlx-4bit"
     )
+
+
+@pytest.mark.parametrize(
+    ("command", "converter", "extra_args"),
+    [
+        ("convert", "mlx_foundry.convert.convert_model", []),
+        ("pipeline", "mlx_foundry.pipeline.convert_model", ["--skip-benchmark", "--skip-publish", "--skip-social"]),
+    ],
+)
+def test_cli_forwards_revision_to_converter(command, converter, extra_args, tmp_path):
+    with patch(converter, return_value=[]) as convert:
+        result = CliRunner().invoke(
+            app,
+            [command, "--model", "org/model", "--output", str(tmp_path), "--revision", PINNED_COMMIT, *extra_args],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert convert.call_args.kwargs["revision"] == PINNED_COMMIT

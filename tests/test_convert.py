@@ -1,5 +1,6 @@
 import json
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +12,17 @@ from mlx_foundry.convert import (
     estimate_required_space_gb,
     validate_quants,
 )
+
+PINNED_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.fixture
+def isolate_conversion(monkeypatch):
+    monkeypatch.setattr("mlx_foundry.convert.ThermalResourceGovernor", None)
+    monkeypatch.setattr("mlx_foundry.convert.SlotLease", None)
+    monkeypatch.setattr("mlx_foundry.convert.flush_accelerator_cache", lambda: None)
+    monkeypatch.setattr("mlx_foundry.convert.get_mlx_lm_version", lambda: "test-version")
+    monkeypatch.setattr("mlx_foundry.convert.get_disk_free_gb", lambda _: 100.0)
 
 
 def test_validate_quants():
@@ -167,3 +179,79 @@ def test_convert_model_uses_snapshot_path(
 
     # Check that symlink was created in snapshot_dir
     assert (snapshot_dir / "model-00001-of-00001.safetensors").is_symlink()
+
+
+@pytest.mark.parametrize("backend", ["mlx_lm", "mlx_vlm"])
+def test_convert_model_uses_and_records_pinned_snapshot(backend, tmp_path, isolate_conversion):
+    snapshot = tmp_path / "snapshots" / PINNED_COMMIT
+    snapshot.mkdir(parents=True)
+    output_dir = tmp_path / "output"
+    model_id = "org/model"
+
+    with (
+        patch("huggingface_hub.model_info", return_value=SimpleNamespace(siblings=[])),
+        patch("mlx_foundry.downloader.download_model_snapshot", return_value=snapshot) as download,
+        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run,
+    ):
+        results = convert_model(model_id, [4], output_dir, backend=backend, revision=PINNED_COMMIT)
+        assert download.call_args.kwargs["revision"] == PINNED_COMMIT
+        command = run.call_args.args[0]
+        assert command[command.index("--hf-path") + 1] == str(snapshot)
+        assert results[0].source_revision == PINNED_COMMIT
+        metadata = json.loads((results[0].output_path / "conversion_metadata.json").read_text())
+        assert metadata["source_model"] == model_id
+        assert metadata["source_revision"] == PINNED_COMMIT
+        assert metadata["backend"] == backend
+        assert f"--revision {PINNED_COMMIT}" in metadata["command"]
+
+        run.reset_mock()
+        reused = convert_model(model_id, [4], output_dir, backend=backend, revision=PINNED_COMMIT)
+        assert reused[0].source_revision == PINNED_COMMIT
+        run.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["mlx_lm", "mlx_vlm"])
+@pytest.mark.parametrize(
+    "invalid_metadata",
+    [{"source_revision": None}, {"source_revision": "a" * 40}, {"source_model": "other/model"}],
+)
+def test_convert_model_rejects_output_with_unproven_pin(
+    backend, invalid_metadata, tmp_path, isolate_conversion
+):
+    snapshot = tmp_path / "snapshots" / PINNED_COMMIT
+    snapshot.mkdir(parents=True)
+    output_path = tmp_path / "model-mlx-4bit"
+    output_path.mkdir()
+    metadata = {"source_model": "org/model", "source_revision": PINNED_COMMIT, "backend": backend, "quant_bits": 4}
+    metadata.update(invalid_metadata)
+    metadata_file = output_path / "conversion_metadata.json"
+    metadata_file.write_text(json.dumps(metadata))
+
+    with (
+        patch("huggingface_hub.model_info", return_value=SimpleNamespace(siblings=[])),
+        patch("mlx_foundry.downloader.download_model_snapshot", return_value=snapshot),
+        patch("subprocess.run") as run,
+        pytest.raises(FileExistsError, match="--force"),
+    ):
+        convert_model("org/model", [4], tmp_path, backend=backend, revision=PINNED_COMMIT)
+
+    assert json.loads(metadata_file.read_text()) == metadata
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["mlx_lm", "mlx_vlm"])
+@pytest.mark.parametrize("missing_directory", [False, True])
+def test_convert_model_pin_failure_blocks_engine(backend, missing_directory, tmp_path, isolate_conversion):
+    with (
+        patch("huggingface_hub.model_info", return_value=SimpleNamespace(siblings=[])),
+        patch("mlx_foundry.downloader.download_model_snapshot") as download,
+        patch("subprocess.run") as run,
+        pytest.raises(OSError, match="snapshot"),
+    ):
+        if missing_directory:
+            download.return_value = tmp_path / "snapshots" / PINNED_COMMIT
+        else:
+            download.side_effect = OSError("pinned snapshot unavailable")
+        convert_model("org/model", [4], tmp_path, backend=backend, revision=PINNED_COMMIT)
+
+    run.assert_not_called()

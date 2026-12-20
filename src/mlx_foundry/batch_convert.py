@@ -25,35 +25,42 @@ from rich.console import Console
 from rich.panel import Panel
 
 from mlx_foundry.convert import check_architecture_support
+from mlx_foundry.downloader import validate_revision
 from mlx_foundry.pipeline import run_pipeline
 from mlx_foundry.utils import get_disk_free_gb
 
 console = Console()
 
-_active_prefetches: dict[str, threading.Thread] = {}
+_active_prefetches: dict[tuple[str, str | None], threading.Thread] = {}
+_prefetch_lock = threading.Lock()
 
 
-def start_prefetch(model_id: str, cache_dir: Path | str | None = None) -> threading.Thread | None:
+def start_prefetch(
+    model_id: str, cache_dir: Path | str | None = None, *, revision: str | None = None
+) -> threading.Thread:
     """Start an asynchronous prefetch download of the model snapshot in the background.
 
     Allows weights for upcoming models to stream over the network concurrently
     while the active model is quantizing, benchmarking, and uploading.
     """
-    if model_id in _active_prefetches and _active_prefetches[model_id].is_alive():
-        return _active_prefetches[model_id]
+    if revision is not None:
+        validate_revision(revision)
+    identity = (model_id, revision)
+    label = f"{model_id}@{revision}" if revision is not None else model_id
 
     import subprocess
 
     def _worker() -> None:
         try:
-            # Check if another process is already downloading this model
-            try:
-                pg = subprocess.run(
-                    ["pgrep", "-f", model_id], capture_output=True, text=True, check=False
-                )
-                pids = [p for p in pg.stdout.strip().split() if p and p != str(os.getpid())]
-            except Exception:  # noqa: BLE001
-                pids = []
+            pids = []
+            if revision is None:
+                try:
+                    pg = subprocess.run(
+                        ["pgrep", "-f", model_id], capture_output=True, text=True, check=False
+                    )
+                    pids = [p for p in pg.stdout.strip().split() if p and p != str(os.getpid())]
+                except OSError:
+                    pass
 
             if pids:
                 console.print(
@@ -72,10 +79,11 @@ def start_prefetch(model_id: str, cache_dir: Path | str | None = None) -> thread
             from mlx_foundry.downloader import download_model_snapshot
 
             console.print(
-                f"[cyan]▸ [Prefetch] Starting concurrent background download for {model_id}...[/cyan]"
+                f"[cyan]▸ [Prefetch] Starting concurrent background download for {label}...[/cyan]"
             )
             download_model_snapshot(
                 model_id,
+                revision=revision,
                 ignore_patterns=[
                     "*.onnx",
                     "*.bin",
@@ -86,16 +94,21 @@ def start_prefetch(model_id: str, cache_dir: Path | str | None = None) -> thread
                     "*.ot",
                 ],
             )
-            console.print(f"[green]✓ [Prefetch] Background download finished for {model_id}[/green]")
+            console.print(f"[green]✓ [Prefetch] Background download finished for {label}[/green]")
         except Exception as e:  # noqa: BLE001
             console.print(
-                f"[yellow]⚠ [Prefetch] Notice: background download for {model_id}: {e}[/yellow]"
+                f"[yellow]⚠ [Prefetch] Notice: background download for {label}: {e}[/yellow]"
             )
 
-    t = threading.Thread(target=_worker, name=f"prefetch-{model_id}", daemon=True)
-    _active_prefetches[model_id] = t
-    t.start()
-    return t
+    with _prefetch_lock:
+        pending = _active_prefetches.get(identity)
+        if pending is not None and pending.is_alive():
+            return pending
+        pending = threading.Thread(target=_worker, name=f"prefetch-{label}", daemon=True)
+        _active_prefetches[identity] = pending
+        pending.start()
+        return pending
+
 
 TIER_1_MODELS = [
     "Qwen/Qwen3-0.6B",
@@ -203,8 +216,36 @@ def save_progress(progress: dict[str, Any], progress_file: Path = PROGRESS_FILE)
     progress_file.write_text(json.dumps(progress, indent=2) + "\n")
 
 
+def _batch_entry(
+    entry: str | dict[str, Any], default_quants: list[int]
+) -> tuple[str, list[int], str | None, str]:
+    if isinstance(entry, str):
+        model_id, marker, pin = entry.rpartition("@")
+        model_id, revision = (model_id, pin) if marker else (entry, None)
+        quants = default_quants
+    else:
+        model_id = entry["model"]
+        revision = entry.get("revision")
+        quants = entry.get("quants", default_quants)
+
+    name = model_id
+    if revision is not None:
+        from huggingface_hub.utils import validate_repo_id
+
+        if not isinstance(revision, str):
+            raise ValueError("revision must be a commit SHA")
+        validate_revision(revision)
+        validate_repo_id(model_id)
+        if "/" not in model_id:
+            raise ValueError("a pinned batch model requires a Hugging Face repository ID")
+        name = f"{model_id}@{revision}"
+
+    progress_key = f"{name}:{','.join(map(str, quants))}" if quants != default_quants else name
+    return model_id, quants, revision, progress_key
+
+
 def run_batch(
-    models: list[Any],
+    models: list[str | dict[str, Any]],
     dry_run: bool = False,
     start_from: int = 0,
     progress_file: Path = PROGRESS_FILE,
@@ -217,6 +258,8 @@ def run_batch(
     """Run batch conversion for a list of models with post-conversion cache cleanup."""
     progress = load_progress(progress_file)
     active_quants = quants or QUANTS
+    entries = [_batch_entry(entry, active_quants) for entry in models]
+    pinned_repositories = {model_id for model_id, _, revision, _ in entries if revision is not None}
 
     console.print(
         Panel.fit(
@@ -231,21 +274,9 @@ def run_batch(
         )
     )
 
-    for i, model_entry in enumerate(models):
+    for i, (model_id, model_quants, revision, progress_key) in enumerate(entries):
         if i < start_from:
             continue
-
-        model_id = model_entry if isinstance(model_entry, str) else model_entry.get("model", "")
-        model_quants = (
-            model_entry.get("quants", active_quants)
-            if isinstance(model_entry, dict)
-            else active_quants
-        )
-        progress_key = (
-            f"{model_id}:{','.join(map(str, model_quants))}"
-            if model_quants != active_quants
-            else model_id
-        )
 
         if progress_key in progress["completed"]:
             console.print(f"[dim]Skipping completed: {progress_key}[/dim]")
@@ -260,37 +291,25 @@ def run_batch(
             break
 
         console.print(
-            f"\n[bold yellow]Processing [{i + 1}/{len(models)}]: {model_id}[/bold yellow]"
+            f"\n[bold yellow]Processing [{i + 1}/{len(models)}]: {progress_key}[/bold yellow]"
         )
 
         # Concurrently prefetch the next upcoming model in the queue
         if prefetch and not dry_run:
-            for next_entry in models[i + 1 :]:
-                next_id = (
-                    next_entry if isinstance(next_entry, str) else next_entry.get("model", "")
-                )
-                next_quants = (
-                    next_entry.get("quants", active_quants)
-                    if isinstance(next_entry, dict)
-                    else active_quants
-                )
-                next_key = (
-                    f"{next_id}:{','.join(map(str, next_quants))}"
-                    if next_quants != active_quants
-                    else next_id
-                )
+            for next_id, _, next_revision, next_key in entries[i + 1 :]:
                 if next_key not in progress["completed"]:
-                    start_prefetch(next_id, cache_dir=cache_dir)
+                    start_prefetch(next_id, cache_dir=cache_dir, revision=next_revision)
                     break
 
-        if model_id in _active_prefetches and _active_prefetches[model_id].is_alive():
+        pending = _active_prefetches.get((model_id, revision))
+        if pending is not None and pending.is_alive():
             console.print(
-                f"[cyan]▸ Waiting for background prefetch of {model_id} to finish...[/cyan]"
+                f"[cyan]▸ Waiting for background prefetch of {progress_key} to finish...[/cyan]"
             )
-            _active_prefetches[model_id].join()
+            pending.join()
 
         if not dry_run:
-            arch_ok, arch_name = check_architecture_support(model_id)
+            arch_ok, arch_name = check_architecture_support(model_id, revision=revision)
             if not arch_ok:
                 console.print(f"[yellow]Skipping unsupported architecture: {arch_name}[/yellow]")
                 progress["skipped"].append(
@@ -302,13 +321,15 @@ def run_batch(
         t0 = time.time()
         try:
             if dry_run:
-                console.print(f"[cyan][DRY RUN] Would convert {model_id} to {model_quants}[/cyan]")
+                console.print(f"[cyan][DRY RUN] Would convert {progress_key} to {model_quants}[/cyan]")
             else:
+                output_dir = OUTPUT_DIR / model_id / revision if revision is not None else OUTPUT_DIR
                 run_pipeline(
                     model_id=model_id,
+                    revision=revision,
                     author=AUTHOR,
                     quants=model_quants,
-                    output_dir=OUTPUT_DIR,
+                    output_dir=output_dir,
                     skip_benchmark=skip_benchmark,
                     skip_publish=skip_publish,
                     skip_social=True,
@@ -337,7 +358,7 @@ def run_batch(
             )
             save_progress(progress, progress_file)
         finally:
-            if not dry_run:
+            if not dry_run and model_id not in pinned_repositories:
                 console.print(f"▸ Purging snapshot cache for {model_id} to reclaim disk space...")
                 cleanup_model_cache(model_id, cache_dir=cache_dir)
 
@@ -354,7 +375,7 @@ def main() -> None:
         "--quants", type=int, nargs="+", default=[4, 8, 16], help="Quantization bit levels"
     )
     parser.add_argument(
-        "--models", nargs="+", default=None, help="Explicit list of Hugging Face model IDs to run"
+        "--models", nargs="+", default=None, help="Hugging Face model IDs, optionally each suffixed with @COMMIT_SHA"
     )
     parser.add_argument(
         "--skip-benchmark", action="store_true", help="Skip local performance benchmarking"
