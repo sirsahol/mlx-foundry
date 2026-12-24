@@ -89,7 +89,7 @@ def convert(
     )
 
     if results:
-        console.print(f"\n[green]✓ Converted {len(results)} model(s) successfully.[/green]")
+        console.print(f"\n[green][OK] Converted {len(results)} model(s) successfully.[/green]")
     else:
         console.print("\n[yellow]No models were converted.[/yellow]")
 
@@ -265,6 +265,115 @@ def pipeline(
         backend=backend,
         prune_source_cache=prune_source_cache,
         base_model_relation=base_model_relation,
+    )
+
+
+@app.command()
+def colab(
+    model: Annotated[
+        list[str],
+        typer.Option(
+            "--model",
+            "-m",
+            help="HuggingFace model spec to convert on Colab (repeatable, supports model@revision).",
+        ),
+    ],
+    quants: Annotated[
+        str, typer.Option("--quants", "-q", help="Comma-separated quantization levels.")
+    ] = "4,8,16",
+    accelerator: Annotated[
+        str, typer.Option("--accelerator", help="Colab accelerator: cpu, T4, L4, G4, A100.")
+    ] = "L4",
+    high_mem: Annotated[
+        bool, typer.Option("--high-mem", help="Request high-RAM Colab runtime.")
+    ] = False,
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            "-b",
+            help="Backend engine: auto, mlx_lm, mlx_vlm, mflux, litert.",
+        ),
+    ] = "auto",
+    account: Annotated[
+        str | None, typer.Option("--account", help="Colab account profile name.")
+    ] = None,
+    cu_reserve_floor: Annotated[
+        float,
+        typer.Option("--cu-reserve-floor", help="Minimum Colab compute-unit reserve floor."),
+    ] = 20.0,
+    allow_usd_spillover: Annotated[
+        bool,
+        typer.Option(
+            "--allow-usd-spillover",
+            help="Allow execution when CU balance is at or below reserve floor or GPU requires spillover.",
+        ),
+    ] = False,
+    benchmark: Annotated[
+        bool,
+        typer.Option(
+            "--benchmark/--no-benchmark",
+            help="Run benchmark on Colab (disabled by default to keep Linux CUDA/CPU separate from Mac Metal).",
+        ),
+    ] = False,
+    author: Annotated[
+        str | None, typer.Option("--author", "-a", help="HuggingFace username.")
+    ] = None,
+    telemetry_path: Annotated[
+        Path | None,
+        typer.Option("--telemetry-path", help="JSONL file path for Colab telemetry output."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview Colab configuration and remote script without running."),
+    ] = False,
+    export_notebook_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--export-notebook",
+            help="Write an nbformat-4 Google Colab .ipynb notebook to this path and exit without launching a VM.",
+        ),
+    ] = None,
+):
+    """Run batch model conversion inside a compute-unit governed Google Colab session."""
+    from mlx_foundry.colab_runner import ColabBatchConfig, ColabBatchRunner, export_notebook
+
+    quant_list = parse_quants(quants)
+    config = ColabBatchConfig(
+        models=model,
+        quants=quant_list,
+        accelerator=accelerator,
+        high_mem=high_mem,
+        backend=backend,
+        account_profile=account,
+        cu_reserve_floor=cu_reserve_floor,
+        allow_usd_spillover=allow_usd_spillover,
+        benchmark=benchmark,
+        author=author,
+        telemetry_path=telemetry_path,
+    )
+
+    if export_notebook_path is not None:
+        written = export_notebook(config, export_notebook_path)
+        console.print(f"[green][OK] Colab notebook exported to {written}[/green]")
+        return
+
+    runner = ColabBatchRunner()
+
+    if dry_run:
+        console.print(
+            f"[cyan]Dry run:[/cyan] accelerator={config.accelerator} "
+            f"high_mem={config.high_mem} backend={config.backend} "
+            f"models={config.models} quants={config.quants}"
+        )
+        typer.echo(runner.build_remote_script(config))
+        return
+
+    result = runner.run(config)
+    console.print(
+        f"[green]Colab conversion completed:[/green] session={result['session']} "
+        f"accelerator={result['accelerator']} cu_delta={result['cu_delta']:.4f} "
+        f"duration={result['duration_seconds']:.2f}s"
     )
 
 
