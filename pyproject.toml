@@ -39,6 +39,11 @@ litert = [
     "ai-edge-torch",
     "mediapipe-genai",
 ]
+# Optional Colab compute-unit governance extra; colab_runner retains a pure-stdlib
+# fallback when wardstone is not installed so zero private dependencies are required.
+colab = [
+    "wardstone>=0.1.2",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
